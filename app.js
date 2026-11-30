@@ -6,6 +6,8 @@ const ROLE={top:'Top',bottom:'Bottom',dress:'One-piece',layer:'Layer',carry:'Car
 const PRESETS={school:{temp:50,sky:'dry',wind:'calm',activity:'everyday'},rain:{temp:54,sky:'rain',wind:'calm',activity:'everyday'},dinner:{temp:58,sky:'dry',wind:'calm',activity:'evening'},yard:{temp:60,sky:'dry',wind:'breezy',activity:'utility'},summer:{temp:85,sky:'dry',wind:'calm',activity:'rehearsal'}};
 let DATA=null,ITEMS=new Map(),cryptoKey=null,epoch=0,view='outfits',gapFilter='all',anchor=null,lastLook=null,toastTimer;
 let state={temp:58,sky:'dry',wind:'calm',activity:'everyday',cold:false,pants:true,unit:'F',wedding:false};
+let weatherRevision=0,weatherTicket=0,weatherMode='manual',cityWeather=null,weatherMessage='';
+const SACRAMENTO_WEATHER='https://api.open-meteo.com/v1/forecast?latitude=38.5816&longitude=-121.4944&current=temperature_2m,apparent_temperature,precipitation,weather_code,wind_speed_10m,is_day&temperature_unit=fahrenheit&wind_speed_unit=mph&timezone=America%2FLos_Angeles&forecast_days=1';
 let saved=new Set();try{saved=new Set(JSON.parse(localStorage.getItem('closet-edit-saved')||'[]'));}catch{}
 const photoCache=new Map(), objectUrls=new Set();
 const decode64=t=>Uint8Array.from(atob(t.replace(/-/g,'+').replace(/_/g,'/')+'='.repeat((4-t.length%4)%4)),c=>c.charCodeAt(0));
@@ -23,7 +25,7 @@ async function unlock(code){
     $('#inventoryLink').href=d.inventoryUrl;$('#gapSheetLink').href=d.gapsSheetUrl;
     $('#footerFreshness').textContent=`Closet snapshot · ${d.updated}`;
     $('#closetCategory').innerHTML='<option value="all">All categories</option>'+[...new Set(d.items.map(i=>i.category))].sort().map(c=>`<option value="${esc(c)}">${esc(c)}</option>`).join('');
-    saved=new Set([...saved].filter(id=>d.looks.some(l=>l.id===id)));renderHero();renderAll();
+    saved=new Set([...saved].filter(id=>d.looks.some(l=>l.id===id)));renderHero();renderAll();loadSacramentoWeather();
   }catch{
     $('#unlockStatus').textContent='That link or code couldn’t unlock the closet. Please open the private link saved in your inventory, or try again.';
     lock();
@@ -31,7 +33,7 @@ async function unlock(code){
   }
 }
 function lock(){
-  epoch++;if($('#detailDialog').open)$('#detailDialog').close();cryptoKey=null;DATA=null;ITEMS.clear();
+  epoch++;weatherTicket++;weatherMode='manual';cityWeather=null;if($('#detailDialog').open)$('#detailDialog').close();cryptoKey=null;DATA=null;ITEMS.clear();
   for(const u of objectUrls)URL.revokeObjectURL(u);objectUrls.clear();photoCache.clear();
   for(const id of ['heroBoard','lookGrid','closetGrid','gapGrid','savedGrid','detailContent'])$('#'+id).replaceChildren();
   $('#ownerLabel').textContent='YOUR PERSONAL EDIT';$('#inventoryLink').removeAttribute('href');$('#gapSheetLink').removeAttribute('href');$('#sourceFreshness').textContent='From your closet inventory';$('#footerFreshness').textContent='';$('#app').hidden=true;$('#locked').hidden=false;$('#unlockStatus').textContent='Your closet is locked. Reopen your personal link to step inside.';
@@ -131,7 +133,46 @@ function changeView(tab,scroll=true){
   $('#hero').hidden=tab!=='outfits';if(tab==='outfits')renderOutfits();else if(tab==='closet')renderCloset();else if(tab==='gaps')renderGaps();else renderSaved();
   if(scroll)$('#workspace').scrollIntoView({behavior:'smooth'});
 }
-function setFilters(patch){state={...state,...patch};$$('[data-preset]').forEach(b=>b.classList.remove('active'));renderOutfits();}
+function setFilters(patch){
+  if(['temp','sky','wind'].some(k=>Object.hasOwn(patch,k))){weatherRevision++;weatherMode='manual';weatherMessage='Your conditions are set manually. Use Sacramento to return to the current local forecast.';}
+  state={...state,...patch};$$('[data-preset]').forEach(b=>b.classList.remove('active'));renderOutfits();renderCityWeather();
+}
+function normalizeCityWeather(raw){
+  const c=raw.current;
+  if(!c||!Number.isFinite(c.temperature_2m)||!Number.isFinite(c.apparent_temperature)||!Number.isFinite(c.wind_speed_10m)||!Number.isFinite(c.weather_code)||!Number.isFinite(c.precipitation))throw Error('Incomplete weather');
+  const code=c.weather_code,snow=[71,73,75,77,85,86].includes(code);
+  let sky=[51,53,55,56,57].includes(code)?'drizzle':[61,63,65,66,67,80,81,82,95,96,99].includes(code)||snow?'rain':'dry';
+  if(sky==='dry'&&c.precipitation>0)sky=c.precipitation<.5?'drizzle':'rain';
+  const wind=c.wind_speed_10m>=15?'windy':c.wind_speed_10m>=7?'breezy':'calm';
+  const condition=snow?'Snow reported':sky==='rain'?'Rain':sky==='drizzle'?'Drizzle':[45,48].includes(code)?'Fog':[1,2,3].includes(code)?'Cloudy':'Clear';
+  let observed='';
+  if(typeof c.time==='string'&&/^\d{4}-\d\d-\d\dT\d\d:\d\d/.test(c.time)&&Number.isFinite(raw.utc_offset_seconds)){
+    const stamp=new Date(Date.parse(c.time+'Z')-raw.utc_offset_seconds*1000);
+    if(Number.isFinite(stamp.getTime()))observed=new Intl.DateTimeFormat('en-US',{timeZone:'America/Los_Angeles',month:'short',day:'numeric',hour:'numeric',minute:'2-digit',timeZoneName:'short'}).format(stamp);
+  }
+  return {temp:Math.max(25,Math.min(100,Math.round(c.apparent_temperature))),feels:c.apparent_temperature,actual:c.temperature_2m,sky,wind,windMph:c.wind_speed_10m,condition,snow,observed,icon:snow?'❄':sky==='rain'?'☂':sky==='drizzle'?'☁':code!==0?'☁':c.is_day===0?'☾':'☀'};
+}
+function renderCityWeather(){
+  const loading=weatherMode==='loading',live=weatherMode==='live';
+  $('#sacramentoWeather').disabled=loading;$('#sacramentoWeather').textContent=loading?'Updating…':live?'Refresh ↻':'Use Sacramento ↻';
+  $('#cityWeatherIcon').textContent=cityWeather?.icon||'☁';
+  $('#cityWeatherTitle').textContent=loading?'Loading Sacramento weather…':live?`Sacramento, CA · feels like ${temperature(cityWeather.feels)}`:'Sacramento default · manual conditions';
+  $('#cityWeatherDetail').textContent=live?`${cityWeather.condition} · ${Math.round(cityWeather.windMph)} mph wind${cityWeather.observed?' · '+cityWeather.observed:''}${cityWeather.snow?' · Wet-weather filter selected; snow-specific protection is not verified.':''}${cityWeather.feels<25||cityWeather.feels>100?' · Guide temperature limited to its 25–100°F range.':''}`:loading?'Using current local feels-like temperature, rain and wind.':weatherMessage||'Adjust the filters or load the current Sacramento forecast.';
+}
+async function loadSacramentoWeather(){
+  if(!DATA)return;const ticket=++weatherTicket,revision=weatherRevision,generation=epoch;
+  weatherMode='loading';renderCityWeather();const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),10000);
+  try{
+    const r=await fetch(SACRAMENTO_WEATHER,{signal:controller.signal,credentials:'omit',referrerPolicy:'no-referrer',cache:'no-cache'});if(!r.ok)throw Error('Weather unavailable');
+    const weather=normalizeCityWeather(await r.json());if(!DATA||generation!==epoch||ticket!==weatherTicket)return;
+    cityWeather=weather;
+    if(revision!==weatherRevision){weatherMode='manual';renderCityWeather();return;}
+    state={...state,temp:weather.temp,sky:weather.sky,wind:weather.wind};weatherMode='live';weatherMessage='';
+    $$('[data-preset]').forEach(b=>b.classList.remove('active'));renderOutfits();renderCityWeather();
+  }catch{
+    if(DATA&&generation===epoch&&ticket===weatherTicket){weatherMode='manual';weatherMessage='Sacramento weather couldn’t load. Your current filters were kept—adjust them manually or tap Use Sacramento to retry.';renderCityWeather();}
+  }finally{clearTimeout(timer);}
+}
 function toast(t){$('#toast').textContent=t;$('#toast').classList.add('show');clearTimeout(toastTimer);toastTimer=setTimeout(()=>$('#toast').classList.remove('show'),2400);}
 function toggleSave(id){
   if(saved.has(id)){saved.delete(id);toast('Removed from your saved edit.');}else{saved.add(id);toast('A little keeper. Saved for another day.');}
@@ -161,13 +202,14 @@ $('#jumpFinder').addEventListener('click',()=>$('#workspace').scrollIntoView({be
 $('#footerInventory').addEventListener('click',()=>{const a=document.createElement('a');a.href=DATA.inventoryUrl;a.target='_blank';a.rel='noopener noreferrer';a.click();});
 $('#temperatureRange').addEventListener('input',e=>setFilters({temp:+e.target.value}));
 $('#temperature').addEventListener('change',e=>{let t=+e.target.value;if(!Number.isFinite(t))return syncFilters();if(state.unit==='C')t=t*9/5+32;setFilters({temp:Math.round(Math.max(25,Math.min(100,t)))});});
-$('#unit').addEventListener('click',()=>{state.unit=state.unit==='F'?'C':'F';renderAll();});
+$('#unit').addEventListener('click',()=>{state.unit=state.unit==='F'?'C':'F';renderAll();renderCityWeather();});
 $$('[data-sky]').forEach(b=>b.addEventListener('click',()=>setFilters({sky:b.dataset.sky})));
 $$('[data-wind]').forEach(b=>b.addEventListener('click',()=>setFilters({wind:b.dataset.wind})));
 $('#activity').addEventListener('change',e=>setFilters({activity:e.target.value,wedding:false}));
 $('#runCold').addEventListener('change',e=>setFilters({cold:e.target.checked}));$('#pantsFirst').addEventListener('change',e=>setFilters({pants:e.target.checked}));
 $$('[data-preset]').forEach(b=>b.addEventListener('click',()=>{anchor=null;setFilters({...PRESETS[b.dataset.preset],cold:false,wedding:false});b.classList.add('active');$('#forecastStatus').textContent='A little starting point. Tweak anything to make it your day.';}));
-$('#reset').addEventListener('click',()=>{anchor=null;setFilters({temp:58,sky:'dry',wind:'calm',activity:'everyday',cold:false,pants:true,wedding:false});$('#forecastText').value='';$('#forecastStatus').textContent='A fresh start. Type your forecast or play with the filters.';});
+$('#reset').addEventListener('click',()=>{anchor=null;setFilters({activity:'everyday',cold:false,pants:true,wedding:false});$('#forecastText').value='';$('#forecastStatus').textContent='A fresh Sacramento forecast. You can still override the weather or choose another activity.';loadSacramentoWeather();});
+$('#sacramentoWeather').addEventListener('click',loadSacramentoWeather);
 $('#clearAnchor').addEventListener('click',()=>{anchor=null;renderOutfits();});
 $('#surprise').addEventListener('click',()=>{const a=matches();if(a.length)openLook(a[Math.floor(Math.random()*a.length)].id);});
 $('#showGapsQuick').addEventListener('click',()=>changeView('gaps'));$('#emptyGaps').addEventListener('click',()=>changeView('gaps'));
